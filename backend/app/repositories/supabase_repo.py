@@ -390,36 +390,73 @@ class SupabaseRepository(Repository):
             # skip malformed rows rather than lying
         return out
 
-    def update_prediction_result(self, prediction_id: str, status: ResultStatus, actual_outcome: bool | None, settled_at: datetime | None = None) -> PredictionRecord | None:
-        # fetch snapshot, update only settlement fields, persist snapshot too (keeps API shape)
-        rows = self._get("/predictions", {"id": f"eq.{prediction_id}", "select": "*", "limit": 1})
-        if not rows:
+    def get_prediction(self, prediction_id: str) -> PredictionRecord | None:
+        rows = self._get(
+            "/predictions",
+            {"id": f"eq.{prediction_id}", "select": "snapshot_json", "limit": 1},
+        )
+        if not rows or not rows[0].get("snapshot_json"):
             return None
-        r = rows[0]
-        snap = r.get("snapshot_json") or {}
         try:
-            pred = PredictionRecord.model_validate(snap)
+            return PredictionRecord.model_validate(rows[0]["snapshot_json"])
         except Exception:
             return None
-        pred.result_status = status
-        pred.actual_outcome = actual_outcome
-        pred.settled_at = settled_at or datetime.now(UTC).replace(tzinfo=None)
-        if pred.stake_kobo:
-            if status == ResultStatus.WON:
-                pred.profit_loss_kobo = round(pred.stake_kobo * (pred.odds - 1.0))
-            elif status == ResultStatus.LOST:
-                pred.profit_loss_kobo = -pred.stake_kobo
-            elif status in {ResultStatus.VOID, ResultStatus.POSTPONED, ResultStatus.ABANDONED}:
-                pred.profit_loss_kobo = 0
+
+    def settle_prediction(
+        self,
+        prediction_id: str,
+        status: ResultStatus,
+        actual_outcome: bool | None,
+        profit_loss_kobo: int,
+        settled_at: datetime,
+        final_home_score: int | None = None,
+        final_away_score: int | None = None,
+    ) -> PredictionRecord | None:
+        existing = self.get_prediction(prediction_id)
+        if existing is None:
+            return None
+        # Only settlement fields are mutable; snapshot odds/probability/model_version stay untouched.
+        updated = existing.model_copy(
+            update={
+                "result_status": status,
+                "actual_outcome": actual_outcome,
+                "profit_loss_kobo": profit_loss_kobo,
+                "settled_at": settled_at,
+                "final_home_score": final_home_score,
+                "final_away_score": final_away_score,
+            }
+        )
         patch = {
-            "status": status.value,
+            "result_status": status.value,
             "actual_outcome": actual_outcome,
-            "settled_at": pred.settled_at.isoformat() if pred.settled_at else None,
-            "profit_loss_kobo": pred.profit_loss_kobo,
-            "snapshot_json": pred.model_dump(mode="json"),
+            "profit_loss_kobo": profit_loss_kobo,
+            "settled_at": settled_at.isoformat(),
+            "final_home_score": final_home_score,
+            "final_away_score": final_away_score,
+            "snapshot_json": updated.model_dump(mode="json"),
         }
         self._patch("/predictions", patch, {"id": f"eq.{prediction_id}"})
-        return pred
+        return updated
+
+    def update_prediction_result(self, prediction_id: str, status: ResultStatus, actual_outcome: bool | None, settled_at: datetime | None = None) -> PredictionRecord | None:
+        # fetch snapshot, update only settlement fields, persist snapshot too (keeps API shape)
+        existing = self.get_prediction(prediction_id)
+        if existing is None:
+            return None
+        derived_profit = 0
+        if status == ResultStatus.WON:
+            derived_profit = round(existing.stake_kobo * (existing.odds - 1.0))
+        elif status == ResultStatus.LOST:
+            derived_profit = -existing.stake_kobo
+        return self.settle_prediction(
+            prediction_id=prediction_id,
+            status=status,
+            actual_outcome=actual_outcome,
+            profit_loss_kobo=derived_profit,
+            settled_at=settled_at or datetime.now(UTC).replace(tzinfo=None),
+            final_home_score=existing.final_home_score,
+            final_away_score=existing.final_away_score,
+        )
 
     def clear_sandbox_predictions(self) -> int:
         # delete sandbox rows
