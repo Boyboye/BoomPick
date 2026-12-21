@@ -1,0 +1,74 @@
+name: Daily Pipeline (Render)
+
+on:
+  schedule:
+    - cron: "0 6 * * *"  # 06:00 UTC: sync fixtures + analyse + log pre-kickoff predictions
+    - cron: "0 21 * * *" # 21:00 UTC: settle finished matches
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Target date (YYYY-MM-DD). Leave empty to use UTC today."
+        required: false
+        type: string
+      job:
+        description: "Which job to run"
+        required: true
+        default: all
+        type: choice
+        options: [all, analysis, settlement]
+
+jobs:
+  run-pipeline:
+    name: Trigger scheduled pipeline
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Resolve date and job
+        id: cfg
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.date }}" ]; then
+            echo "date=${{ inputs.date }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "${{ inputs.job }}" ]; then
+            echo "job=${{ inputs.job }}" >> "$GITHUB_OUTPUT"
+          elif [ "$(date -u +%H)" -ge 18 ]; then
+            echo "job=settlement" >> "$GITHUB_OUTPUT"
+          else
+            echo "job=analysis" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger analysis
+        if: steps.cfg.outputs.job == 'analysis' || steps.cfg.outputs.job == 'all'
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          TARGET_DATE: ${{ steps.cfg.outputs.date }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${BACKEND_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "BACKEND_URL and CRON_SECRET secrets are required" >&2
+            exit 1
+          fi
+          curl --fail-with-body -sS -X POST \
+            "${BACKEND_URL%/}/api/automation/run?date=${TARGET_DATE}" \
+            -H "Accept: application/json" -H "X-Cron-Secret: ${CRON_SECRET}"
+
+      - name: Trigger settlement
+        if: steps.cfg.outputs.job == 'settlement' || steps.cfg.outputs.job == 'all'
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${BACKEND_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "BACKEND_URL and CRON_SECRET secrets are required" >&2
+            exit 1
+          fi
+          curl --fail-with-body -sS -X POST \
+            "${BACKEND_URL%/}/api/automation/settle" \
+            -H "Accept: application/json" -H "X-Cron-Secret: ${CRON_SECRET}"
